@@ -1,0 +1,550 @@
+// ============================================================
+//  LYTRONIX — Prisma Schema
+//  Database: MongoDB (Atlas)
+//  Generator: prisma-client-js
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+
+}
+
+datasource db {
+  provider = "mongodb"
+
+}
+
+// ────────────────────────────────────────────────────────────
+//  ENUMS
+// ────────────────────────────────────────────────────────────
+
+enum AdminRole {
+  SUPER_ADMIN
+  ADMIN
+}
+
+/// Granular permission bits assigned to ADMIN accounts.
+/// SUPER_ADMIN implicitly holds all permissions.
+enum Permission {
+  PRODUCT_READ
+  PRODUCT_WRITE
+  ORDER_READ
+  ORDER_WRITE
+  STOCK_WRITE
+  CUSTOMER_READ
+  ANALYTICS_READ
+}
+
+enum ProductCategory {
+  CELL        // Individual lithium cell
+  BMS         // Battery Management System
+  CASE        // Battery case / enclosure
+  PACK        // Assembled battery pack (CELL + BMS + CASE composite)
+}
+
+enum BalancingType {
+  ACTIVE
+  PASSIVE
+}
+
+/// Quality / grade tier of a lithium cell
+enum CellGrade {
+  GRADE_A
+  GRADE_B
+  RECLAIMED
+}
+
+enum OrderStatus {
+  PENDING     // Created, awaiting payment (if required)
+  CONFIRMED   // Payment received OR no advance required — stock deducted here
+  SHIPPED     // Handed to courier
+  DELIVERED   // Received by customer
+  COMPLETED   // COD remainder collected; fully settled
+  CANCELLED   // Expired / manually cancelled
+  RETURNED    // Shipped order returned by customer; stock restored
+}
+
+enum OrderChannel {
+  STOREFRONT  // Customer placed order via website
+  MANUAL      // Admin created order on behalf of customer
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIALLY_PAID  // Advance received; COD balance outstanding
+  PAID            // Fully paid (advance = 100% or COD collected)
+  REFUNDED
+}
+
+enum SmsEventType {
+  ORDER_CREATED
+  PAYMENT_REMINDER_DAY1
+  PAYMENT_REMINDER_DAY3
+  ORDER_CONFIRMED
+  ORDER_CANCELLED
+  ORDER_SHIPPED
+}
+
+// ────────────────────────────────────────────────────────────
+//  ADMIN USER
+// ────────────────────────────────────────────────────────────
+
+/// Platform staff accounts (Super Admin + Admin).
+/// Customers are stored in the Customer model.
+model AdminUser {
+  id          String       @id @default(auto()) @map("_id") @db.ObjectId
+  email       String       @unique
+  /// bcrypt-hashed password
+  password    String
+  name        String
+  role        AdminRole    @default(ADMIN)
+  /// Only meaningful when role = ADMIN; SUPER_ADMIN ignores this
+  permissions Permission[]
+  isActive    Boolean      @default(true)
+
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  /// Orders manually created by this admin
+  manualOrders Order[]     @relation("ManualOrderCreatedBy")
+  /// Stock adjustments made by this admin
+  stockLogs   StockLog[]
+
+  @@map("admin_users")
+}
+
+// ────────────────────────────────────────────────────────────
+//  CUSTOMER
+// ────────────────────────────────────────────────────────────
+
+/// Customers are identified solely by phone number (no password).
+/// Upserted on every order — created on first order.
+/// On every subsequent order, name / zilla / upazilla / address are
+/// overwritten with the latest values supplied in the new order.
+/// Each Order independently snapshots the address used at that time,
+/// so historical records remain correct even when the customer later
+/// provides a different address.
+model Customer {
+  id       String  @id @default(auto()) @map("_id") @db.ObjectId
+
+  /// Primary, immutable identifier — never changed after creation.
+  phone    String  @unique
+
+  // ── Contact & delivery details — overwritten on every order upsert ──────
+  // If a customer submits a new order with a different zilla/upazilla/address,
+  // these fields are updated to reflect the new information.
+  name     String
+  zilla    String   // Most-recent delivery district
+  upazilla String   // Most-recent delivery sub-district
+  address  String   // Most-recent full delivery address
+
+  /// Incremented each time an order transitions to COMPLETED.
+  completedOrderCount Int     @default(0)
+  /// Set manually by admin or auto-tagged when completedOrderCount >= threshold.
+  isTrusted           Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  /// Reflects the last time name or address details were updated.
+  updatedAt DateTime @updatedAt
+
+  orders Order[]
+
+  @@map("customers")
+}
+
+// ────────────────────────────────────────────────────────────
+//  PRODUCT — polymorphic via productCategory
+// ────────────────────────────────────────────────────────────
+
+/// Single collection stores all product types: CELL, BMS, CASE, PACK.
+/// The brand field sits on the root document and applies to every type.
+/// For an assembled PACK, all three components (cell, BMS, case) must
+/// share the same brand — enforced at the application layer.
+/// Type-specific fields live in embedded composite types.
+/// PACK has no stock of its own — availability is derived from components.
+model Product {
+  id              String          @id @default(auto()) @map("_id") @db.ObjectId
+  sku             String          @unique
+  name            String
+  productCategory ProductCategory
+  /// Manufacturer brand — applies to ALL product types (CELL, BMS, CASE, PACK).
+  brand           String
+
+  description     String   // Rich text / markdown product description
+  /// Structured technical specification stored as a JSON string.
+  technicalSpec   String?
+
+  price     Float  // Selling price in BDT
+  costPrice Float? // Purchase / cost price for profit analytics
+
+  isVisible              Boolean @default(true)   // If false, hidden from storefront
+  requiresAdvancePayment Boolean @default(false)
+  /// Fixed BDT advance amount required before order is confirmed.
+  advanceAmount          Float?
+  /// Alternative: advance as % of price (0-100). Takes precedence over advanceAmount.
+  advancePercent         Float?
+
+  // ── Media attachments ────────────────────────────────────────────────────
+  /// Ordered gallery images. The first entry is the primary / cover image.
+  images ProductImage[]
+  /// Ordered product videos (hosted files or YouTube/Vimeo embeds).
+  videos ProductVideo[]
+
+  /// Units in stock. Populated for CELL, BMS, and CASE.
+  /// NULL for PACK — availability is derived from cellProduct.stock,
+  /// bmsProduct.stock, and caseProduct.stock at query time.
+  stock Int?
+
+  // ── Type-specific embedded documents (exactly one populated) ────────────
+  cellDetails CellDetails? // productCategory = CELL
+  bmsDetails  BmsDetails?  // productCategory = BMS
+  caseDetails CaseDetails? // productCategory = CASE
+  packDetails PackDetails? // productCategory = PACK
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orderItems OrderItem[]
+  stockLogs  StockLog[]
+
+  @@map("products")
+}
+
+// ── Embedded composite types ─────────────────────────────────────────────────
+
+/// A single product image with metadata.
+/// Stored as an embedded array inside the Product document.
+/// images[0] is treated as the primary / cover image by the storefront.
+type ProductImage {
+  /// Public URL or CDN storage path to the image file.
+  url      String
+  /// Alt text for accessibility and SEO.
+  altText  String?
+  /// Zero-based display order index within the gallery.
+  position Int
+}
+
+/// A single product video with metadata.
+/// Supports both hosted video files and external embed links.
+type ProductVideo {
+  /// Direct video file URL (CDN/S3) OR an embed URL (YouTube, Vimeo, etc.).
+  url       String
+  /// Human-readable label shown beneath the video e.g. "Product Overview".
+  title     String?
+  /// "hosted" for a direct video file | "youtube" | "vimeo" | "other"
+  videoType String  @default("hosted")
+  /// Thumbnail image URL — shown before the video plays.
+  thumbnail String?
+  /// Zero-based display order index.
+  position  Int
+}
+
+/// Lithium cell details. Brand sits on the parent Product document.
+type CellDetails {
+  grade          CellGrade
+  /// Nominal cell voltage in V — e.g. 3.2 for LFP, 3.7 for NMC.
+  nominalVoltage Float
+  /// Cell capacity in Ah — e.g. 50, 100, 280.
+  capacityAh     Float
+}
+
+/// Battery Management System details. Brand sits on the parent Product document.
+type BmsDetails {
+  chargeCurrentMax    Float         // Max sustained charge current (A)
+  dischargeCurrentMax Float         // Max sustained discharge current (A)
+  balancingType       BalancingType
+  /// Balancing current rating e.g. 1.0, 2.0 (A).
+  balancingCurrentA   Float
+  /// Cell series configuration this BMS supports e.g. "4S", "8S", "8S-16S".
+  cellSeriesConfig    String?
+}
+
+/// Battery case / enclosure details. Brand sits on the parent Product document.
+type CaseDetails {
+  /// Compatible pack voltage(s) e.g. "12.8V", "24V", "12.8V / 24V".
+  compatibleVoltage String
+  /// Enclosure material e.g. "ABS Plastic", "Aluminium Alloy".
+  material          String?
+  /// External dimensions e.g. "300x150x100 mm".
+  dimensions        String?
+  /// Ingress protection rating e.g. "IP65", "IP67".
+  ipRating          String?
+}
+
+/// Assembled battery pack. References one CELL, one BMS, and one CASE product.
+/// ALL THREE components and the pack itself must share the same brand.
+/// cellCount must be a multiple of 4.
+/// Availability is derived — never tracked as its own stock counter.
+type PackDetails {
+  /// Assembled pack nominal voltage e.g. 12.8, 24, 48.
+  packVoltageV   Float
+  /// Assembled pack capacity in Ah e.g. 100, 200.
+  packCapacityAh Float
+  /// Number of cells consumed per pack. Must be a multiple of 4.
+  cellCount      Int
+
+  // ── CELL component reference + denormalised display fields ───────────────
+  /// ObjectId of the CELL Product used in this pack.
+  cellProductId  String    @db.ObjectId
+  cellSku        String    // Denormalised for display without join
+  cellBrand      String    // Must equal packBrand
+  cellGrade      CellGrade
+  cellVoltageV   Float     // Denormalised nominal voltage
+  cellCapacityAh Float     // Denormalised capacity
+
+  // ── BMS component reference + denormalised display fields ────────────────
+  /// ObjectId of the BMS Product used in this pack.
+  bmsProductId      String        @db.ObjectId
+  bmsSku            String        // Denormalised
+  bmsBrand          String        // Must equal packBrand
+  bmsBalancingType  BalancingType
+  bmsBalancingCurrA Float         // Denormalised balancing current
+
+  // ── CASE component reference + denormalised display fields ───────────────
+  /// ObjectId of the CASE Product used in this pack.
+  caseProductId String @db.ObjectId
+  caseSku       String // Denormalised
+  caseBrand     String // Must equal packBrand
+
+  /// Denormalised brand shared by all three components and the pack itself.
+  /// Application MUST enforce: cellBrand == bmsBrand == caseBrand == packBrand.
+  packBrand String
+}
+
+// ────────────────────────────────────────────────────────────
+//  ORDER
+// ────────────────────────────────────────────────────────────
+
+model Order {
+  id          String @id @default(auto()) @map("_id") @db.ObjectId
+  /// Human-readable sequential ID e.g. "LYT-20260001".
+  orderNumber String @unique
+
+  // ── Customer reference + full address snapshot ────────────────────────────
+  // The Customer record is always updated to the latest address on upsert.
+  // The Order independently snapshots the address used at the moment of
+  // order creation, preserving correct historical records.
+  customerId    String @db.ObjectId
+  customer      Customer @relation(fields: [customerId], references: [id])
+  customerName  String   // Snapshot of name at order time
+  customerPhone String   // Snapshot; also used for SMS notifications
+  zilla         String   // Delivery district at order time
+  upazilla      String   // Delivery sub-district at order time
+  address       String   // Full delivery address at order time
+  comments      String?  // Optional customer notes / special instructions
+
+  channel          OrderChannel @default(STOREFRONT)
+  /// Set when channel = MANUAL — identifies the admin who created the order.
+  createdByAdminId String?      @db.ObjectId
+  createdByAdmin   AdminUser?   @relation("ManualOrderCreatedBy", fields: [createdByAdminId], references: [id])
+
+  status        OrderStatus   @default(PENDING)
+  paymentStatus PaymentStatus @default(UNPAID)
+
+  // ── Financials ────────────────────────────────────────────────────────────
+  subtotal    Float            // Sum of all line totals
+  advanceDue  Float @default(0) // Total advance payment required across all items
+  advancePaid Float @default(0) // Amount received via bKash
+  codAmount   Float @default(0) // Balance to collect on delivery
+  totalAmount Float            // = subtotal (shipping out of scope v1)
+
+  // ── Status transition timestamps ──────────────────────────────────────────
+  confirmedAt DateTime?
+  shippedAt   DateTime?
+  deliveredAt DateTime?
+  completedAt DateTime?
+  cancelledAt DateTime?
+  returnedAt  DateTime?
+
+  // ── SMS reminder tracking ─────────────────────────────────────────────────
+  reminderDay1SentAt DateTime?
+  reminderDay3SentAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  items    OrderItem[]
+  checkout Checkout?
+  payments Payment[]
+  smsLogs  SmsLog[]
+
+  @@index([status])
+  @@index([customerId])
+  @@index([customerPhone])
+  @@index([createdAt])
+  @@index([channel])
+  @@map("orders")
+}
+
+// ────────────────────────────────────────────────────────────
+//  ORDER ITEM
+// ────────────────────────────────────────────────────────────
+
+model OrderItem {
+  id    String @id @default(auto()) @map("_id") @db.ObjectId
+  orderId String @db.ObjectId
+  order   Order  @relation(fields: [orderId], references: [id])
+
+  productId       String          @db.ObjectId
+  product         Product         @relation(fields: [productId], references: [id])
+  /// Snapshotted at order time — no join needed to display order history.
+  productCategory ProductCategory
+  productName     String
+  sku             String
+  quantity        Int     // Multiple of 4 for CELL; 1+ for BMS / CASE / PACK
+  unitPrice       Float   // Snapshot of price at order time
+  lineTotal       Float   // unitPrice x quantity
+
+  /// Populated only for PACK items. Records the exact cell, BMS, and case
+  /// SKUs deducted and the quantities involved. Used to restore stock correctly
+  /// if the order is returned, without re-deriving from pack definition.
+  packSnapshot PackSnapshot?
+
+  @@index([orderId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+/// Immutable snapshot embedded in an OrderItem for every PACK purchase.
+/// Records the three stock deductions performed when the order was confirmed.
+type PackSnapshot {
+  // ── Cell ──────────────────────────────────────────────────────────────────
+  cellProductId String @db.ObjectId
+  cellSku       String
+  cellsDeducted Int    // = PackDetails.cellCount x item.quantity
+
+  // ── BMS ───────────────────────────────────────────────────────────────────
+  bmsProductId String @db.ObjectId
+  bmsSku       String
+  bmsDeducted  Int    // = 1 x item.quantity
+
+  // ── Case ──────────────────────────────────────────────────────────────────
+  caseProductId String @db.ObjectId
+  caseSku       String
+  casesDeducted Int    // = 1 x item.quantity
+}
+
+// ────────────────────────────────────────────────────────────
+//  CHECKOUT
+// ────────────────────────────────────────────────────────────
+
+/// Internal checkout record — one per order (1:1 via unique orderId).
+/// checkoutId is a UUID we generate and embed in the public Checkout Link:
+///   https://lytronix.com/checkout/{checkoutId}
+///
+/// IMPORTANT: This is NOT a bKash URL. The bKash payment session is
+/// created live by calling the bKash API when the customer opens the link.
+model Checkout {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  /// UUID used in the public Checkout Link URL — safe to expose.
+  checkoutId        String    @default(uuid())
+  orderId           String   @unique @db.ObjectId
+  order             Order    @relation(fields: [orderId], references: [id])
+
+  amountDue         Float    // Advance amount the customer must pay via bKash
+  expiresAt         DateTime
+  isExpired         Boolean  @default(false)
+  /// Incremented each time an admin regenerates the link (creates a new UUID).
+  regenerationCount Int      @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([checkoutId])
+  @@index([expiresAt])
+  @@map("checkouts")
+}
+
+// ────────────────────────────────────────────────────────────
+//  PAYMENT  (bKash transaction records)
+// ────────────────────────────────────────────────────────────
+
+/// One record per bKash payment attempt.
+/// An order may accumulate multiple Payment records (retries after failure).
+/// Unique constraints on bkashPaymentId and bkashTrxId enforce idempotency —
+/// duplicate bKash callbacks cannot produce duplicate confirmed payments.
+model Payment {
+  id    String @id @default(auto()) @map("_id") @db.ObjectId
+  orderId String @db.ObjectId
+  order   Order  @relation(fields: [orderId], references: [id])
+
+  /// Returned by bKash Create Payment API — null until initiated.
+  bkashPaymentId String? 
+  /// Returned by bKash Execute Payment API — null until execution succeeds.
+  bkashTrxId     String? @unique
+
+  amount   Float
+  currency String @default("BDT")
+
+  /// "initiated" | "completed" | "failed" | "cancelled" | "refunded"
+  bkashStatus      String
+  /// Full JSON body from bKash Execute Payment stored verbatim for reconciliation.
+  bkashRawResponse String?
+
+  initiatedAt DateTime  @default(now())
+  completedAt DateTime?
+
+  @@index([orderId])
+  @@index([bkashPaymentId])
+  @@map("payments")
+}
+
+// ────────────────────────────────────────────────────────────
+//  STOCK LOG
+// ────────────────────────────────────────────────────────────
+
+/// Immutable, append-only audit trail. One record per stock movement.
+/// Applies to CELL, BMS, and CASE products only.
+/// PACK products are never logged here — their components are logged instead.
+model StockLog {
+  id        String @id @default(auto()) @map("_id") @db.ObjectId
+  productId String @db.ObjectId
+  product   Product @relation(fields: [productId], references: [id])
+
+  /// Positive = stock added (manual top-up or return).
+  /// Negative = stock deducted (order confirmed).
+  delta      Int
+  /// Absolute stock level AFTER this movement — allows timeline reconstruction.
+  stockAfter Int
+
+  /// "ORDER_CONFIRMED" | "ORDER_RETURNED" | "MANUAL_ADJUSTMENT"
+  reason  String
+  orderId String?    @db.ObjectId // Set for ORDER_CONFIRMED / ORDER_RETURNED
+  adminId String?    @db.ObjectId // Set for MANUAL_ADJUSTMENT
+  admin   AdminUser? @relation(fields: [adminId], references: [id])
+  /// Free-text note required for MANUAL_ADJUSTMENT entries.
+  note    String?
+
+  /// Immutable — this field is never updated after insert.
+  createdAt DateTime @default(now())
+
+  @@index([productId])
+  @@index([orderId])
+  @@map("stock_logs")
+}
+
+// ────────────────────────────────────────────────────────────
+//  SMS LOG
+// ────────────────────────────────────────────────────────────
+
+/// Records every outbound SMS attempt and its outcome.
+/// Used for resend logic, failure diagnosis, and preventing duplicate reminders.
+model SmsLog {
+  id      String @id @default(auto()) @map("_id") @db.ObjectId
+  orderId String @db.ObjectId
+  order   Order  @relation(fields: [orderId], references: [id])
+
+  phone     String
+  eventType SmsEventType
+  message   String
+  /// "sent" | "failed"
+  status    String
+  /// Provider error message if status = "failed".
+  error     String?
+
+  sentAt DateTime @default(now())
+
+  @@index([orderId])
+  @@index([phone])
+  @@map("sms_logs")
+}
